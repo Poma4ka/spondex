@@ -1,14 +1,14 @@
 package main
 
 import (
+	"context"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"spondex/internal/app"
 	"spondex/internal/config"
-	"spondex/internal/infrastructure/spotify"
-	"spondex/internal/infrastructure/yandex"
-	"spondex/internal/repository/json"
-	"spondex/internal/usecase/sync"
 )
 
 func main() {
@@ -17,13 +17,10 @@ func main() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
-	repo := repository.NewJSONRepository(cfg.DBPath)
-	yandex := yandex.NewClient(cfg.YandexToken, cfg.YandexUserID)
-	spotify := spotify.NewClient(cfg.SpotifyToken)
+	application := app.New(cfg)
 
-	syncCase := sync.NewSyncUseCase(repo, yandex, spotify)
-	
-	application := app.NewApp(cfg, syncCase)
-	
-	application.Run()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	application.Run(ctx)
 }

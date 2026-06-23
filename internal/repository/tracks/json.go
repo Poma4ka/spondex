@@ -1,4 +1,4 @@
-package repository
+package tracks
 
 import (
 	"encoding/json"
@@ -6,20 +6,18 @@ import (
 	"sync"
 
 	"spondex/internal/domain"
+	"spondex/internal/repository"
 )
 
-// SyncRepository handles persistent storage of synced tracks state.
-type SyncRepository interface {
-	Load() ([]domain.Track, error)
-	Save(tracks []domain.Track) error
-}
+// ensure implementation
+var _ repository.SyncRepository = (*jsonRepository)(nil)
 
 type jsonRepository struct {
 	filePath string
 	mu       sync.RWMutex
 }
 
-func NewJSONRepository(filePath string) SyncRepository {
+func NewJSONRepository(filePath string) repository.SyncRepository {
 	return &jsonRepository{filePath: filePath}
 }
 

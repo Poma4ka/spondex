@@ -3,24 +3,27 @@ package sync
 import (
 	"github.com/rs/zerolog/log"
 	"spondex/internal/domain"
-	"spondex/internal/repository/json"
+	"spondex/internal/repository"
+	"spondex/internal/usecase"
 )
 
-type SyncUseCase struct {
+type syncUseCase struct {
 	repo          repository.SyncRepository
 	yandexMusic   domain.Provider
 	spotifyClient domain.Provider
 }
 
-func NewSyncUseCase(repo repository.SyncRepository, yandex, spotify domain.Provider) *SyncUseCase {
-	return &SyncUseCase{
+var _ usecase.SyncUseCase = (*syncUseCase)(nil)
+
+func NewSyncUseCase(repo repository.SyncRepository, yandex, spotify domain.Provider) usecase.SyncUseCase {
+	return &syncUseCase{
 		repo:          repo,
 		yandexMusic:   yandex,
 		spotifyClient: spotify,
 	}
 }
 
-func (u *SyncUseCase) Run() error {
+func (u *syncUseCase) Run() error {
 	log.Info().Msg("Starting synchronization process")
 
 	yandexTracks, err := u.yandexMusic.GetLikedTracks()

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+
 	"spondex/pkg/env"
 )
 
@@ -13,5 +15,9 @@ type Config struct {
 }
 
 func LoadConfig() (*Config, error) {
-	return env.ReadAs[Config](".env")
+	envFile := os.Getenv("ENV_FILE")
+	if envFile == "" {
+		envFile = ".env"
+	}
+	return env.ReadAs[Config](envFile)
 }
