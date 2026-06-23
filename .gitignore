@@ -1,0 +1,34 @@
+# Binaries
+spondex
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go build cache
+.cache/
+coverage.out
+coverage.html
+
+# Environment files
+.env
+.env.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data
+data/
+db.json
+
+# Docker
+Dockerfile.local
+.dist
