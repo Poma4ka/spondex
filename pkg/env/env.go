@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	DefaultOptions = env.Options{}
+	DefaultOptions   = env.Options{}
 	DefaultValidator = validator.New()
 )
 

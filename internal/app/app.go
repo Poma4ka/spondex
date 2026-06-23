@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"github.com/rs/zerolog/log"
+
 	"spondex/internal/config"
 	"spondex/internal/infrastructure/spotify"
 	"spondex/internal/infrastructure/yandex"
@@ -23,12 +25,24 @@ type app struct {
 }
 
 func New(cfg *config.Config) App {
-	repo := tracks.NewJSONRepository(cfg.DBPath)
-	yandexClient := yandex.NewClient(cfg.YandexToken, cfg.YandexUserID)
+	err := os.MkdirAll(cfg.DBPath, os.ModeDir)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed create db dir")
+	}
+
+	tracksRepo := tracks.NewJSONRepository(cfg.DBPath)
+
+	yandexClient := yandex.NewClient(cfg.YandexToken, "")
+	userID, err := yandexClient.GetUserID()
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to get yandex user id")
+	}
+	yandexClient = yandex.NewClient(cfg.YandexToken, userID)
+
 	spotifyClient := spotify.NewClient(cfg.SpotifyToken)
 
-	syncCase := sync.NewSyncUseCase(repo, yandexClient, spotifyClient)
-	
+	syncCase := sync.NewSyncUseCase(tracksRepo, yandexClient, spotifyClient)
+
 	return &app{
 		cfg:      cfg,
 		syncCase: syncCase,
@@ -36,13 +50,16 @@ func New(cfg *config.Config) App {
 }
 
 func (a *app) Run(ctx context.Context) {
-	// ... rest of the code is unchanged ...
-
-	ticker := time.NewTicker(time.Hour) // Simplified, use interval from config
+	interval, err := time.ParseDuration(a.cfg.SyncInterval)
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to parse sync interval, defaulting to 1h")
+		interval = time.Hour
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	log.Info().Msg("Application started")
-	
+
 	for {
 		select {
 		case <-ctx.Done():

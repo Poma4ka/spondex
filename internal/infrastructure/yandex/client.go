@@ -4,20 +4,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
+
 	"spondex/internal/domain"
 )
 
 type Client struct {
 	token  string
 	userID string
+	client *http.Client
 }
 
 func NewClient(token, userID string) *Client {
-	return &Client{token: token, userID: userID}
+	return &Client{token: token, userID: userID, client: &http.Client{}}
 }
 
-func (c *Client) GetLikedTracks() ([]domain.Track, error) {
-	req, err := http.NewRequest("GET", "https://api.music.yandex.ru/landing-blocks/collection/playlist-with-likes?count=1000", nil)
+func (c *Client) doRequest(method, path string, body *url.Values) (*http.Response, error) {
+	u := "https://api.music.yandex.ru" + "/" + strings.TrimPrefix(path, "/")
+	var bodyReader *strings.Reader
+	if body != nil {
+		bodyReader = strings.NewReader(body.Encode())
+	}
+
+	req, err := http.NewRequest(method, u, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -25,8 +35,16 @@ func (c *Client) GetLikedTracks() ([]domain.Track, error) {
 	req.Header.Set("Authorization", "OAuth "+c.token)
 	req.Header.Set("X-Yandex-Music-Multi-Auth-User-Id", c.userID)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
 
-	resp, err := http.DefaultClient.Do(req)
+	return c.client.Do(req)
+}
+
+func (c *Client) GetLikedTracks() ([]domain.Track, error) {
+	path := fmt.Sprintf("/users/%s/likes/tracks", c.userID)
+	resp, err := c.doRequest("GET", path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -57,5 +75,60 @@ func (c *Client) GetLikedTracks() ([]domain.Track, error) {
 	return tracks, nil
 }
 
-func (c *Client) AddTrack(track domain.Track) error    { return nil } // Implement if needed
-func (c *Client) RemoveTrack(track domain.Track) error { return nil } // Implement if needed
+func (c *Client) GetUserID() (string, error) {
+	resp, err := c.doRequest("GET", "/account/status", nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unexpected status code on account status: %d", resp.StatusCode)
+	}
+
+	var statusResp struct {
+		Result struct {
+			Account struct {
+				UID int64 `json:"uid"`
+			} `json:"account"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&statusResp); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d", statusResp.Result.Account.UID), nil
+}
+
+func (c *Client) AddTrack(track domain.Track) error {
+	path := fmt.Sprintf("/users/%s/likes/tracks/add-multiple", c.userID)
+	data := url.Values{}
+	data.Set("track-ids", track.ID)
+
+	resp, err := c.doRequest("POST", path, &data)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code on add: %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (c *Client) RemoveTrack(track domain.Track) error {
+	path := fmt.Sprintf("/users/%s/likes/tracks/remove", c.userID)
+	data := url.Values{}
+	data.Set("track-ids", track.ID)
+
+	resp, err := c.doRequest("POST", path, &data)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code on remove: %d", resp.StatusCode)
+	}
+	return nil
+}

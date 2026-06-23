@@ -3,6 +3,7 @@ package tracks
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"spondex/internal/domain"
@@ -10,15 +11,15 @@ import (
 )
 
 // ensure implementation
-var _ repository.SyncRepository = (*jsonRepository)(nil)
+var _ repository.TracksRepository = (*jsonRepository)(nil)
 
 type jsonRepository struct {
 	filePath string
 	mu       sync.RWMutex
 }
 
-func NewJSONRepository(filePath string) repository.SyncRepository {
-	return &jsonRepository{filePath: filePath}
+func NewJSONRepository(dbPath string) repository.TracksRepository {
+	return &jsonRepository{filePath: filepath.Join(dbPath, filename)}
 }
 
 func (r *jsonRepository) Load() ([]domain.Track, error) {
