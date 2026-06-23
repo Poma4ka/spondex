@@ -3,6 +3,7 @@ package yandex
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,18 +17,23 @@ type Client struct {
 	client *http.Client
 }
 
-func NewClient(token, userID string) *Client {
-	return &Client{token: token, userID: userID, client: &http.Client{}}
-}
+func NewClient(token string) (*Client, error) {
+	c := &Client{token: token, client: &http.Client{}}
 
-func (c *Client) doRequest(method, path string, body *url.Values) (*http.Response, error) {
-	u := "https://api.music.yandex.ru" + "/" + strings.TrimPrefix(path, "/")
-	var bodyReader *strings.Reader
-	if body != nil {
-		bodyReader = strings.NewReader(body.Encode())
+	var err error
+
+	c.userID, err = c.GetUserID()
+	if err != nil {
+		return nil, err
 	}
 
-	req, err := http.NewRequest(method, u, bodyReader)
+	return c, nil
+}
+
+func (c *Client) doRequest(method, path string, body io.Reader) (*http.Response, error) {
+	u := "https://api.music.yandex.ru" + "/" + strings.TrimPrefix(path, "/")
+
+	req, err := http.NewRequest(method, u, body)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +110,7 @@ func (c *Client) AddTrack(track domain.Track) error {
 	data := url.Values{}
 	data.Set("track-ids", track.ID)
 
-	resp, err := c.doRequest("POST", path, &data)
+	resp, err := c.doRequest("POST", path, strings.NewReader(data.Encode()))
 	if err != nil {
 		return err
 	}
@@ -121,7 +127,7 @@ func (c *Client) RemoveTrack(track domain.Track) error {
 	data := url.Values{}
 	data.Set("track-ids", track.ID)
 
-	resp, err := c.doRequest("POST", path, &data)
+	resp, err := c.doRequest("POST", path, strings.NewReader(data.Encode()))
 	if err != nil {
 		return err
 	}

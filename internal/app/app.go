@@ -32,12 +32,10 @@ func New(cfg *config.Config) App {
 
 	tracksRepo := tracks.NewJSONRepository(cfg.DBPath)
 
-	yandexClient := yandex.NewClient(cfg.YandexToken, "")
-	userID, err := yandexClient.GetUserID()
+	yandexClient, err := yandex.NewClient(cfg.YandexToken)
 	if err != nil {
-		log.Fatal().Err(err).Msg("failed to get yandex user id")
+		log.Fatal().Err(err).Msg("failed to create yandex client")
 	}
-	yandexClient = yandex.NewClient(cfg.YandexToken, userID)
 
 	spotifyClient := spotify.NewClient(cfg.SpotifyToken)
 

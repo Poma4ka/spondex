@@ -7,8 +7,8 @@ import (
 )
 
 type Config struct {
-	YandexToken  string `env:"YANDEX_TOKEN,required"`
-	SpotifyToken string `env:"SPOTIFY_TOKEN,required"`
+	YandexToken  string `env:"YANDEX_TOKEN" validate:"required"`
+	SpotifyToken string `env:"SPOTIFY_TOKEN" validate:"required"`
 	DBPath       string `env:"DB_PATH" envDefault:"data/"`
 	SyncInterval string `env:"SYNC_INTERVAL" envDefault:"1h"`
 }
