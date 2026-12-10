@@ -2,10 +2,11 @@ package main
 
 import (
 	"context"
-	"log"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/rs/zerolog/log"
 
 	"spondex/internal/app"
 	"spondex/internal/config"
@@ -14,13 +15,17 @@ import (
 func main() {
 	cfg, err := config.LoadConfig()
 	if err != nil {
-		log.Fatalf("failed to load config: %v", err)
+		log.Fatal().Err(err).Msg("load config")
 	}
-
-	application := app.New(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	application.Run(ctx)
+	application, err := app.New(cfg)
+	if err != nil {
+		log.Fatal().Err(err).Msg("init app")
+	}
+	if err := application.Run(ctx); err != nil {
+		log.Fatal().Err(err).Msg("run app")
+	}
 }

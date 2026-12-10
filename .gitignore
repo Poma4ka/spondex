@@ -32,3 +32,4 @@ db.json
 # Docker
 Dockerfile.local
 .dist
+.claude/

@@ -1,0 +1,10 @@
+.git
+.github
+.idea
+.vscode
+.claude
+.dist
+data
+.env
+.env.*
+!.env.example

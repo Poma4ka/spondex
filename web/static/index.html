@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spondex</title>
+  <script>
+    // Applied before first paint to avoid a light flash in dark mode.
+    (function () {
+      const pref = localStorage.getItem("theme") || "system";
+      const dark = pref === "dark" || (pref === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-sync" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8M18.5 2v4h-4M5.5 22v-4h4"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0V7zM12 17v5"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-9.2-9A5 5 0 0 1 12 6a5 5 0 0 1 9.2 5c-2.2 4.6-9.2 9-9.2 9z"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+</svg>
+
+<header class="topbar">
+  <div class="brand"><span class="logo"></span>Spondex</div>
+  <div class="topbar-actions">
+    <span id="sync-info" class="sync-info"></span>
+    <button class="icon-btn" id="sync-now" title="Синхронизировать сейчас"><svg><use href="#i-sync"/></svg></button>
+    <button class="icon-btn" id="theme-toggle"><svg><use href="#i-system"/></svg></button>
+    <button class="icon-btn" id="open-connections" title="Подключения">
+      <svg><use href="#i-plug"/></svg><span class="dot-alert" id="connections-alert" hidden></span>
+    </button>
+  </div>
+</header>
+
+<div id="sync-error" class="banner" hidden></div>
+
+<div id="onboarding" class="onboarding" hidden>
+  <div class="card welcome">
+    <h2>Подключите платформы</h2>
+    <p class="muted">Spondex синхронизирует плейлисты и «Мне нравится» между Spotify и Яндекс Музыкой. Для начала подключите оба аккаунта.</p>
+    <div class="welcome-status">
+      <div class="welcome-row"><span class="pf spotify">S</span>Spotify<span class="state" id="welcome-spotify"></span></div>
+      <div class="welcome-row"><span class="pf yandex">Я</span>Яндекс Музыка<span class="state" id="welcome-yandex"></span></div>
+    </div>
+    <button class="btn primary" id="welcome-connect">Подключить</button>
+  </div>
+</div>
+
+<main class="layout" id="workspace" hidden>
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <span class="section-title">Плейлисты</span>
+      <button class="icon-btn small" id="new-playlist" title="Новый плейлист"><svg><use href="#i-plus"/></svg></button>
+    </div>
+    <form id="create-playlist" class="create-playlist" hidden>
+      <input id="playlist-name" placeholder="Название плейлиста" required autocomplete="off">
+    </form>
+    <ul id="playlists" class="playlists"></ul>
+  </aside>
+
+  <section class="content">
+    <div id="playlist-empty" class="empty">
+      <svg><use href="#i-list"/></svg>
+      <p>Выберите плейлист</p>
+    </div>
+
+    <div id="playlist-content" hidden>
+      <div class="playlist-head">
+        <div>
+          <h1 id="playlist-title"></h1>
+          <div class="playlist-meta"><span id="playlist-markers" class="pfs"></span><span id="track-count" class="muted"></span></div>
+        </div>
+      </div>
+
+      <form id="search-form" class="searchbar">
+        <svg><use href="#i-search"/></svg>
+        <input id="search-query" placeholder="Фильтр по плейлисту · Enter — найти трек на платформах" autocomplete="off">
+        <kbd>/</kbd>
+      </form>
+
+      <div id="search-results" class="results" hidden>
+        <div class="results-head">
+          <span class="section-title">Найдено на платформах</span>
+          <button type="button" class="icon-btn small" id="search-close" title="Скрыть"><svg><use href="#i-x"/></svg></button>
+        </div>
+        <ul id="search-list" class="tracks"></ul>
+      </div>
+
+      <ul id="tracks" class="tracks"></ul>
+    </div>
+  </section>
+</main>
+
+<dialog id="connections">
+  <div class="dialog-head">
+    <h2>Подключения</h2>
+    <button type="button" class="icon-btn" data-close title="Закрыть"><svg><use href="#i-x"/></svg></button>
+  </div>
+
+  <section class="conn">
+    <div class="conn-head">
+      <span class="pf spotify">S</span>
+      <div class="conn-title">Spotify<small id="spotify-state"></small></div>
+      <button type="button" class="btn ghost small" id="spotify-logout" hidden>Отключить</button>
+    </div>
+    <details id="spotify-details">
+      <summary>Ключи приложения</summary>
+      <form id="spotify-form" class="stack">
+        <p class="muted">Создайте приложение в <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Dashboard</a> и добавьте Redirect URI:</p>
+        <button type="button" class="copy" id="spotify-redirect" title="Скопировать"></button>
+        <input id="spotify-client-id" placeholder="Client ID" autocomplete="off" required>
+        <input type="password" id="spotify-client-secret" placeholder="Client Secret" autocomplete="off">
+        <button type="submit" class="btn primary">Проверить и войти</button>
+      </form>
+    </details>
+  </section>
+
+  <section class="conn">
+    <div class="conn-head">
+      <span class="pf yandex">Я</span>
+      <div class="conn-title">Яндекс Музыка<small id="yandex-state"></small></div>
+      <button type="button" class="btn ghost small" id="yandex-logout" hidden>Отключить</button>
+    </div>
+    <div class="stack">
+      <button type="button" class="btn primary" id="yandex-device-start">Войти по коду</button>
+      <div id="yandex-device-code" class="device" hidden>
+        <p>Откройте <a id="yandex-device-link" target="_blank" rel="noopener"></a> и введите код</p>
+        <div class="device-code" id="yandex-user-code"></div>
+        <p class="muted" id="yandex-device-status"></p>
+      </div>
+      <details>
+        <summary>Ввести токен вручную</summary>
+        <form id="yandex-form" class="stack">
+          <p class="muted">Получите токен на <a id="yandex-token-link" target="_blank" rel="noopener">странице Яндекса</a> и скопируйте <code>access_token</code> из адресной строки. Такой токен не обновляется автоматически.</p>
+          <input type="password" id="yandex-token" placeholder="OAuth токен" autocomplete="off" required>
+          <button type="submit" class="btn">Проверить и сохранить</button>
+        </form>
+      </details>
+    </div>
+  </section>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
