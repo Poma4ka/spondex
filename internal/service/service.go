@@ -69,6 +69,9 @@ func (s *Service) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	// followUp fires the next batch of a large import; there is at most one pending at a time.
+	var followUp <-chan time.Time
+
 	s.TriggerSync()
 	for {
 		select {
@@ -76,12 +79,20 @@ func (s *Service) Run(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 		case <-s.trigger:
+		case <-followUp:
 		}
+		followUp = nil
 		if !s.ready() {
 			continue
 		}
-		if err := s.Sync(ctx); err != nil {
+		pending, err := s.Sync(ctx)
+		if err != nil {
 			log.Error().Err(err).Msg("sync failed")
+		}
+		// The initial import is split into small batches; the next one starts soon unless a
+		// platform asked to wait, in which case the regular interval applies.
+		if pending > 0 && err == nil && s.spotify.RateLimitedUntil().IsZero() {
+			followUp = time.After(followUpDelay)
 		}
 	}
 }
@@ -115,6 +126,8 @@ type Status struct {
 	Syncing   bool          `json:"syncing"`
 	LastSync  time.Time     `json:"lastSync"`
 	LastError string        `json:"lastError,omitempty"`
+	// SpotifyLimitedUntil is set while Spotify rejects requests; matching resumes after it.
+	SpotifyLimitedUntil *time.Time `json:"spotifyLimitedUntil,omitempty"`
 }
 
 func (s *Service) Status() Status {
@@ -124,7 +137,12 @@ func (s *Service) Status() Status {
 		yandexStatus.Expiry = &tok.Expiry
 		yandexStatus.AutoRefresh = tok.RefreshToken != ""
 	}
+	var limited *time.Time
+	if until := s.spotify.RateLimitedUntil(); !until.IsZero() {
+		limited = &until
+	}
 	return Status{
+		SpotifyLimitedUntil: limited,
 		Spotify: SpotifyStatus{
 			Configured:  s.spotify.Configured(),
 			Authorized:  s.spotify.Authorized(),

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -110,12 +111,26 @@ func (s *Service) AddTrack(ctx context.Context, playlistID string, t domain.Trac
 
 	t.ID = newID()
 	t.NotFound = nil
+	links := newLinkIndex(s.store.View().Playlists)
 	for _, p := range platforms {
 		if t.PlatformID(p) != "" || pl.PlatformID(p) == "" {
 			continue
 		}
+		// A song already matched in any playlist is not searched for again.
+		if info, ok := links.lookup(domain.Other(p), t.PlatformID(domain.Other(p))); ok {
+			if info.notFound {
+				t.MarkNotFound(p)
+			} else {
+				t.SetPlatformID(p, info.id)
+			}
+			continue
+		}
 		// No exclusion here: a song already in the playlist must be reported as a duplicate.
-		match, err := domain.FindMatch(ctx, s.providers[p], t.Remote(domain.Other(p)), nil)
+		match, _, err := domain.FindMatch(ctx, s.providers[p], t.Remote(domain.Other(p)), nil)
+		var limited *domain.RateLimitError
+		if errors.As(err, &limited) {
+			continue // left without a not-found marker, so sync links it once the limit is over
+		}
 		if err != nil {
 			return domain.Track{}, fmt.Errorf("search on %s: %w", p, err)
 		}
@@ -190,11 +205,24 @@ func (s *Service) updatePlaylist(id string, fn func(*domain.Playlist)) error {
 	})
 }
 
+// SearchWarning tells that a platform could not be searched: rate limited until a moment, or failed.
+type SearchWarning struct {
+	Platform     domain.Platform `json:"platform"`
+	LimitedUntil *time.Time      `json:"limitedUntil,omitempty"`
+	Error        string          `json:"error,omitempty"`
+}
+
+// SearchResult holds merged tracks and notes about platforms that could not be searched.
+type SearchResult struct {
+	Tracks   []domain.Track  `json:"tracks"`
+	Warnings []SearchWarning `json:"warnings,omitempty"`
+}
+
 // Search queries all authorized platforms and merges results that are the same song.
-func (s *Service) Search(ctx context.Context, query string) ([]domain.Track, error) {
+func (s *Service) Search(ctx context.Context, query string) (SearchResult, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return []domain.Track{}, nil
+		return SearchResult{Tracks: []domain.Track{}}, nil
 	}
 
 	results := make(map[domain.Platform][]domain.RemoteTrack, len(platforms))
@@ -217,15 +245,29 @@ func (s *Service) Search(ctx context.Context, query string) ([]domain.Track, err
 	wg.Wait()
 
 	// A failing platform does not hide results of the other one.
-	var failed []error
+	var (
+		failed     []error
+		warnings   []SearchWarning
+		anyLimited bool
+	)
 	for _, p := range platforms {
-		if err := errs[p]; err != nil {
-			log.Warn().Err(err).Str("platform", string(p)).Msg("search failed")
-			failed = append(failed, fmt.Errorf("search on %s: %w", p, err))
+		err := errs[p]
+		if err == nil {
+			continue
 		}
+		var limited *domain.RateLimitError
+		if errors.As(err, &limited) {
+			anyLimited = true
+			warnings = append(warnings, SearchWarning{Platform: p, LimitedUntil: &limited.Until})
+		} else {
+			log.Warn().Err(err).Str("platform", string(p)).Msg("search failed")
+			warnings = append(warnings, SearchWarning{Platform: p, Error: err.Error()})
+		}
+		failed = append(failed, fmt.Errorf("search on %s: %w", p, err))
 	}
-	if len(failed) > 0 && len(failed) == len(errs) {
-		return nil, errors.Join(failed...)
+	// A rate limit is reported as a warning even when no platform could be searched.
+	if len(failed) > 0 && len(failed) == len(errs) && !anyLimited {
+		return SearchResult{}, errors.Join(failed...)
 	}
 
 	merged := make([]domain.Track, 0)
@@ -244,7 +286,55 @@ func (s *Service) Search(ctx context.Context, query string) ([]domain.Track, err
 			merged = append(merged, t)
 		}
 	}
-	return merged, nil
+	return SearchResult{Tracks: merged, Warnings: warnings}, nil
+}
+
+// DeletePlaylist deletes a linked playlist on both platforms. Liked tracks cannot be deleted.
+func (s *Service) DeletePlaylist(ctx context.Context, id string) error {
+	if err := s.lock(); err != nil {
+		return err
+	}
+	defer s.mu.Unlock()
+
+	pl, err := s.Playlist(id)
+	if err != nil {
+		return err
+	}
+	if pl.SpotifyID == domain.LikedID || pl.YandexID == domain.LikedID {
+		return fmt.Errorf("%w: liked tracks cannot be deleted", ErrInvalid)
+	}
+
+	var deleted []domain.Platform
+	for _, p := range platforms {
+		remoteID := pl.PlatformID(p)
+		if remoteID == "" {
+			continue
+		}
+		if err := s.providers[p].DeletePlaylist(ctx, remoteID); err != nil {
+			err = fmt.Errorf("delete on %s: %w", p, err)
+			if len(deleted) == 0 {
+				return err
+			}
+			// Already deleted sides are unlinked and the pair is marked for deletion, so the next
+			// sync finishes the deletion on this one.
+			if uerr := s.updatePlaylist(id, func(pl *domain.Playlist) {
+				for _, d := range deleted {
+					pl.SetPlatformID(d, "")
+				}
+				pl.Missing = true
+			}); uerr != nil {
+				return errors.Join(err, uerr)
+			}
+			return fmt.Errorf("deleted on %s; %w; the next sync retries it", deleted[0], err)
+		}
+		deleted = append(deleted, p)
+		log.Info().Str("playlist", pl.Name).Str("platform", string(p)).Msg("playlist deleted")
+	}
+
+	return s.store.Update(func(st *domain.State) error {
+		st.Playlists = slices.DeleteFunc(st.Playlists, func(x domain.Playlist) bool { return x.ID == id })
+		return nil
+	})
 }
 
 func isLiked(p PlaylistSummary) bool {

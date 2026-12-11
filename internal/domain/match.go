@@ -12,8 +12,6 @@ const (
 	sameRecordingDelta = 3 * time.Second
 	// maxVersionDelta separates versions of a song: beyond it a track is a live, remix or edit version.
 	maxVersionDelta = 15 * time.Second
-	// minLooseTitle is the min title key length for which a title alone identifies a recording.
-	minLooseTitle = 10
 	// minSkeleton is the min consonant skeleton length to compare artists by it.
 	minSkeleton = 3
 )
@@ -74,14 +72,13 @@ func similar(a, b string) bool {
 // Matches reports whether two tracks are the same song: similar title, a similar artist and
 // a duration that does not point to another version.
 func (t RemoteTrack) Matches(o RemoteTrack) bool {
-	delta, known := t.durationDelta(o)
-	if delta > maxVersionDelta {
+	if delta, _ := t.durationDelta(o); delta > maxVersionDelta {
 		return false
 	}
-	title := NormalizeTitle(t.Title)
-	if !similarTitle(title, NormalizeTitle(o.Title)) {
+	if !similarTitle(NormalizeTitle(t.Title), NormalizeTitle(o.Title)) {
 		return false
 	}
+	// No match by title alone: a cover by another artist often has the same title and length.
 	for _, a := range t.Artists {
 		for _, b := range o.Artists {
 			if similarArtist(a, b) {
@@ -89,8 +86,7 @@ func (t RemoteTrack) Matches(o RemoteTrack) bool {
 			}
 		}
 	}
-	// Artists romanized irregularly ("Сплин" / "Splean"): a long title with the same duration is enough.
-	return known && delta <= sameRecordingDelta && len(looseKey(title)) >= minLooseTitle
+	return false
 }
 
 // SameRecording is Matches plus a close duration, used to collapse duplicate releases.

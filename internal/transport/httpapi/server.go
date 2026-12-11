@@ -8,6 +8,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -43,6 +45,7 @@ func NewHandler(svc *service.Service, static fs.FS, auth BasicAuth) http.Handler
 	mux.HandleFunc("GET /api/playlists", s.playlists)
 	mux.HandleFunc("POST /api/playlists", s.createPlaylist)
 	mux.HandleFunc("GET /api/playlists/{id}", s.playlist)
+	mux.HandleFunc("DELETE /api/playlists/{id}", s.deletePlaylist)
 	mux.HandleFunc("POST /api/playlists/{id}/tracks", s.addTrack)
 	mux.HandleFunc("DELETE /api/playlists/{id}/tracks/{trackId}", s.removeTrack)
 	mux.HandleFunc("GET /api/search", s.search)
@@ -211,12 +214,20 @@ func (s *Server) removeTrack(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
-	tracks, err := s.svc.Search(r.Context(), r.URL.Query().Get("q"))
+	result, err := s.svc.Search(r.Context(), r.URL.Query().Get("q"))
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tracks)
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) deletePlaylist(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.DeletePlaylist(r.Context(), r.PathValue("id")); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // decode accepts only JSON bodies: cross-site forms cannot send this content type without a CORS
@@ -237,7 +248,11 @@ func errorBody(msg string) map[string]string { return map[string]string{"error":
 
 func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
+	var limited *domain.RateLimitError
 	switch {
+	case errors.As(err, &limited):
+		status = http.StatusTooManyRequests
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(time.Until(limited.Until).Seconds())+1)))
 	case errors.Is(err, service.ErrNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, service.ErrInvalid):

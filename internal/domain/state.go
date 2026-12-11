@@ -46,11 +46,15 @@ func (t *Track) Remote(p Platform) RemoteTrack {
 // Playlist is a linked pair of playlists. Tracks is the snapshot from the last sync,
 // used as the base for detecting additions and removals on each platform.
 type Playlist struct {
-	ID        string  `json:"id"`
-	Name      string  `json:"name"`
-	SpotifyID string  `json:"spotifyId,omitempty"`
-	YandexID  string  `json:"yandexId,omitempty"`
-	Tracks    []Track `json:"tracks"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	SpotifyID string `json:"spotifyId,omitempty"`
+	YandexID  string `json:"yandexId,omitempty"`
+	// Tracks is the snapshot of the last sync; nil until the first merge of the pair.
+	Tracks []Track `json:"tracks"`
+	// Missing marks a pair whose playlist was absent on a platform in the previous pass;
+	// the deletion is propagated only when the absence is confirmed by the next pass.
+	Missing bool `json:"missing,omitempty"`
 }
 
 func (p *Playlist) PlatformID(pl Platform) string {

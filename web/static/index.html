@@ -27,6 +27,7 @@
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
   <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-9.2-9A5 5 0 0 1 12 6a5 5 0 0 1 9.2 5c-2.2 4.6-9.2 9-9.2 9z"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -41,7 +42,11 @@
   </div>
 </header>
 
-<div id="sync-error" class="banner" hidden></div>
+<div id="sync-error" class="banner" hidden>
+  <span id="sync-error-text"></span>
+  <button type="button" class="icon-btn small" id="sync-error-close" title="Скрыть"><svg><use href="#i-x"/></svg></button>
+</div>
+<div id="rate-limit" class="banner info" hidden></div>
 
 <div id="onboarding" class="onboarding" hidden>
   <div class="card welcome">
@@ -79,6 +84,7 @@
           <h1 id="playlist-title"></h1>
           <div class="playlist-meta"><span id="playlist-markers" class="pfs"></span><span id="track-count" class="muted"></span></div>
         </div>
+        <button type="button" class="icon-btn" id="delete-playlist" title="Удалить плейлист на обеих платформах"><svg><use href="#i-trash"/></svg></button>
       </div>
 
       <form id="search-form" class="searchbar">
@@ -88,6 +94,7 @@
       </form>
 
       <div id="search-results" class="results" hidden>
+        <p id="search-warnings" class="search-warnings" hidden></p>
         <div class="results-head">
           <span class="section-title">Найдено на платформах</span>
           <button type="button" class="icon-btn small" id="search-close" title="Скрыть"><svg><use href="#i-x"/></svg></button>

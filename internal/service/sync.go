@@ -15,10 +15,22 @@ import (
 var platforms = []domain.Platform{domain.Spotify, domain.Yandex}
 
 const (
-	syncTimeout   = 2 * time.Minute
-	lookupTimeout = 20 * time.Second
-	lookupBatch   = 20
+	syncTimeout = 2 * time.Minute
+	// lookupTimeout bounds one track lookup, so a hung search cannot take the whole pass.
+	lookupTimeout = 30 * time.Second
+	// lookupBatch is the number of track lookups per platform in one pass. Each lookup makes up to
+	// three search requests; bursts get the app banned by Spotify for hours.
+	lookupBatch = 20
+	// followUpDelay is the pause before the next pass while lookups are still pending.
+	followUpDelay = time.Minute
 )
+
+// lookupBudget is the number of lookups left per platform in the current pass.
+type lookupBudget map[domain.Platform]int
+
+func newLookupBudget() lookupBudget {
+	return lookupBudget{domain.Spotify: lookupBatch, domain.Yandex: lookupBatch}
+}
 
 // Sync reconciles all playlists on both platforms.
 //
@@ -26,9 +38,11 @@ const (
 // a platform compared to the snapshot was removed there and is removed from the other platform;
 // a track absent from the snapshot was added and is copied to the other platform. On the first run
 // the snapshot is empty, so both platforms are merged.
-func (s *Service) Sync(ctx context.Context) error {
+//
+// It returns the number of track lookups left for the following passes.
+func (s *Service) Sync(ctx context.Context) (int, error) {
 	if !s.ready() {
-		return ErrNotReady
+		return 0, ErrNotReady
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -39,7 +53,9 @@ func (s *Service) Sync(ctx context.Context) error {
 	log.Info().Msg("sync started")
 	pass, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
-	err := s.sync(pass)
+	pending, err := s.sync(pass)
+	// A rate limit is shown as a separate notice; the postponed work continues once it is over.
+	err = dropRateLimits(err)
 
 	errText := ""
 	if err != nil {
@@ -52,13 +68,13 @@ func (s *Service) Sync(ctx context.Context) error {
 	}); uerr != nil && err == nil {
 		err = uerr
 	}
-	log.Info().Dur("took", time.Since(started)).AnErr("error", err).Msg("sync finished")
-	return err
+	log.Info().Dur("took", time.Since(started)).Int("pendingLookups", pending).AnErr("error", err).Msg("sync finished")
+	return pending, err
 }
 
-func (s *Service) sync(ctx context.Context) error {
+func (s *Service) sync(ctx context.Context) (int, error) {
 	if err := s.resetNotFound(); err != nil {
-		return err
+		return 0, err
 	}
 	var errs []error
 	playlists, err := s.linkPlaylists(ctx)
@@ -66,16 +82,20 @@ func (s *Service) sync(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("link playlists: %w", err))
 	}
 
+	budget := newLookupBudget()
+	links := newLinkIndex(s.store.View().Playlists)
+	pending := 0
 	for _, pl := range playlists {
 		if ctx.Err() != nil {
 			break
 		}
-		log.Info().Str("playlist", pl.Name).Msg("syncing playlist")
-		if err := s.syncPlaylist(ctx, pl); err != nil {
+		left, err := s.syncPlaylist(ctx, pl, budget, links)
+		pending += left
+		if err != nil {
 			errs = append(errs, fmt.Errorf("playlist %q: %w", pl.Name, err))
 		}
 	}
-	return errors.Join(append(errs, ctx.Err())...)
+	return pending, errors.Join(append(errs, ctx.Err())...)
 }
 
 // linkPlaylists pairs playlists across platforms by name and creates the missing counterparts
@@ -100,13 +120,30 @@ func (s *Service) linkPlaylists(ctx context.Context) ([]domain.Playlist, error) 
 			exists[p][rp.ID] = true
 		}
 	}
+	if err := checkListings(st.Playlists, exists); err != nil {
+		return nil, err
+	}
 
 	var (
 		playlists []domain.Playlist
 		ready     []domain.Playlist
 		errs      []error
+		// carried keeps snapshots of broken links per remote playlist, for the re-created pairs.
+		carried = map[domain.Platform]map[string][]domain.Track{domain.Spotify: {}, domain.Yandex: {}}
 	)
 	for _, pl := range st.Playlists {
+		// Liked tracks paired with a regular playlist is a broken link left by an older version:
+		// it is dropped without deleting anything, so both sides are paired again below.
+		if (pl.SpotifyID == domain.LikedID) != (pl.YandexID == domain.LikedID) {
+			log.Warn().Str("playlist", pl.Name).Msg("unlinking liked tracks paired with a regular playlist")
+			for _, p := range platforms {
+				if id := pl.PlatformID(p); id != "" {
+					carried[p][id] = sideOf(pl.Tracks, p)
+				}
+			}
+			continue
+		}
+
 		gone := false
 		for _, p := range platforms {
 			id := pl.PlatformID(p)
@@ -118,21 +155,28 @@ func (s *Service) linkPlaylists(ctx context.Context) ([]domain.Playlist, error) 
 			}
 		}
 		if !gone {
+			pl.Missing = false
 			playlists = append(playlists, pl)
-			if (pl.SpotifyID == domain.LikedID) != (pl.YandexID == domain.LikedID) {
-				errs = append(errs, fmt.Errorf("playlist %q: liked tracks must be linked to the other platform's liked tracks", pl.Name))
-				continue
-			}
 			ready = append(ready, pl)
 			continue
 		}
-		if !exists[domain.Spotify][pl.SpotifyID] && !exists[domain.Yandex][pl.YandexID] {
+
+		switch {
+		case pl.Missing:
+			// Absent for the second pass in a row, or a deletion requested in the UI: delete below.
+		case pl.Tracks == nil:
+			// Never merged: the remaining side may hold tracks that exist nowhere else, so it is
+			// unlinked rather than deleted and paired again as a new playlist.
+			log.Warn().Str("playlist", pl.Name).Msg("unlinking a playlist removed before its first sync")
+			for _, p := range platforms {
+				delete(known[p], pl.PlatformID(p))
+			}
 			continue
-		}
-		if pl.Tracks == nil || pl.SpotifyID == "" || pl.YandexID == "" ||
-			pl.SpotifyID == domain.LikedID || pl.YandexID == domain.LikedID {
+		default:
+			// A glitch in a single listing must never delete a playlist: confirm on the next pass.
+			log.Info().Str("playlist", pl.Name).Msg("playlist missing on a platform, deletion pending")
+			pl.Missing = true
 			playlists = append(playlists, pl)
-			errs = append(errs, fmt.Errorf("playlist %q: counterpart missing; verify the link before removing either playlist", pl.Name))
 			continue
 		}
 
@@ -155,7 +199,9 @@ func (s *Service) linkPlaylists(ctx context.Context) ([]domain.Playlist, error) 
 	var fresh []domain.Playlist
 	for _, sp := range remote[domain.Spotify] {
 		if !known[domain.Spotify][sp.ID] {
-			fresh = append(fresh, domain.Playlist{ID: newID(), Name: sp.Name, SpotifyID: sp.ID})
+			fresh = append(fresh, domain.Playlist{
+				ID: newID(), Name: sp.Name, SpotifyID: sp.ID, Tracks: carried[domain.Spotify][sp.ID],
+			})
 		}
 	}
 	for _, yp := range remote[domain.Yandex] {
@@ -170,9 +216,14 @@ func (s *Service) linkPlaylists(ctx context.Context) ([]domain.Playlist, error) 
 		})
 		if idx >= 0 {
 			fresh[idx].YandexID = yp.ID
+			if side := carried[domain.Yandex][yp.ID]; side != nil {
+				fresh[idx].Tracks = append(slices.Clip(fresh[idx].Tracks), side...)
+			}
 			continue
 		}
-		fresh = append(fresh, domain.Playlist{ID: newID(), Name: yp.Name, YandexID: yp.ID})
+		fresh = append(fresh, domain.Playlist{
+			ID: newID(), Name: yp.Name, YandexID: yp.ID, Tracks: carried[domain.Yandex][yp.ID],
+		})
 	}
 
 	for _, pl := range fresh {
@@ -221,10 +272,12 @@ func (s *Service) linkPlaylists(ctx context.Context) ([]domain.Playlist, error) 
 	return ready, errors.Join(errs...)
 }
 
-func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist) error {
+// syncPlaylist reconciles one playlist and returns the number of lookups left for later passes.
+func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist, budget lookupBudget, links linkIndex) (int, error) {
 	active := map[domain.Platform]bool{}
 	current := map[domain.Platform][]domain.RemoteTrack{}
 	present := map[domain.Platform]map[string]bool{}
+	unreadable := map[domain.Platform]int{}
 	for _, p := range platforms {
 		present[p] = map[string]bool{}
 		id := pl.PlatformID(p)
@@ -233,11 +286,15 @@ func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist) error {
 		}
 		tracks, err := s.providers[p].PlaylistTracks(ctx, id)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		active[p] = true
-		current[p] = tracks
 		for _, t := range tracks {
+			if t.ID == "" {
+				unreadable[p]++
+				continue
+			}
+			current[p] = append(current[p], t)
 			present[p][domain.IDKey(p, t.ID)] = true
 		}
 	}
@@ -246,13 +303,20 @@ func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist) error {
 	toRemove := map[domain.Platform][]string{}
 
 	// Removals: a snapshot track that disappeared from any platform is removed everywhere.
+	// While a platform returns entries it cannot read, a missing track may be one of them,
+	// so removals from that platform wait until the listing is complete again.
 	kept := make([]domain.Track, 0, len(pl.Tracks))
 	var removedTracks []domain.Track
+	postponed := 0
 	for _, t := range pl.Tracks {
 		removed := false
 		for _, p := range platforms {
 			id := t.PlatformID(p)
 			if active[p] && id != "" && !present[p][domain.IDKey(p, id)] {
+				if unreadable[p] > 0 {
+					postponed++
+					continue
+				}
 				removed = true
 			}
 		}
@@ -267,6 +331,12 @@ func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist) error {
 				toRemove[p] = append(toRemove[p], id)
 			}
 		}
+	}
+
+	if postponed > 0 {
+		log.Warn().Str("playlist", pl.Name).Int("unreadableSpotify", unreadable[domain.Spotify]).
+			Int("unreadableYandex", unreadable[domain.Yandex]).Int("postponed", postponed).
+			Msg("platform returned unreadable entries, removals postponed")
 	}
 
 	known := map[domain.Platform]map[string]bool{}
@@ -314,22 +384,30 @@ func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist) error {
 		// Checkpoint observed IDs while keeping removals queued until their writes succeed.
 		observed := slices.Concat(kept, removedTracks)
 		if err := s.updatePlaylist(pl.ID, func(pl *domain.Playlist) { pl.Tracks = observed }); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
-	lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
-	defer cancel()
+	// Only after the checkpoint: a reused link is stored as soon as its write to the platform succeeds.
+	kept = reuseLinks(kept, removedTracks, links, active, present, known, toAdd)
+
 	counterpart := func(t *domain.Track, o domain.Platform, r domain.RemoteTrack) error {
-		match, err := domain.FindMatch(lookupCtx, s.providers[o], r, func(id string) bool { return known[o][domain.IDKey(o, id)] })
+		p := domain.Other(o)
+		lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
+		defer cancel()
+		match, excluded, err := domain.FindMatch(lookupCtx, s.providers[o], r, func(id string) bool { return known[o][domain.IDKey(o, id)] })
 		if err != nil {
 			return fmt.Errorf("search on %s: %w", o, err)
 		}
 		if match == nil {
 			t.MarkNotFound(o)
+			if !excluded {
+				links.remember(p, t.PlatformID(p), linkInfo{notFound: true})
+			}
 			return nil
 		}
 		t.SetPlatformID(o, match.ID)
+		links.rememberLink(p, t.PlatformID(p), o, match.ID)
 		known[o][domain.IDKey(o, match.ID)] = true
 		if !present[o][domain.IDKey(o, match.ID)] {
 			toAdd[o] = append(toAdd[o], match.ID)
@@ -340,7 +418,6 @@ func (s *Service) syncPlaylist(ctx context.Context, pl domain.Playlist) error {
 	// A missing ID without a not-found marker stays eligible for the next pass.
 	var lookupErr error
 	attempts := 0
-lookup:
 	for i := range kept {
 		for _, o := range platforms {
 			p := domain.Other(o)
@@ -348,38 +425,73 @@ lookup:
 			if !active[o] || t.PlatformID(o) != "" || t.PlatformID(p) == "" || slices.Contains(t.NotFound, o) {
 				continue
 			}
-			if attempts >= lookupBatch {
-				break lookup
+			if budget[o] <= 0 || ctx.Err() != nil {
+				continue
 			}
+			budget[o]--
 			attempts++
-			if err := counterpart(t, o, t.Remote(p)); err != nil {
-				lookupErr = err
-				break lookup
+			err := counterpart(t, o, t.Remote(p))
+			var limited *domain.RateLimitError
+			switch {
+			case errors.As(err, &limited):
+				// Postponed, not failed: the lookup is retried once the limit is over.
+				budget[o] = 0
+			case err != nil:
+				budget[o] = 0
+				lookupErr = errors.Join(lookupErr, err)
 			}
 		}
 	}
-	cancel()
 
+	// Writes. A link is stored only once its track is on both platforms; links of failed adds are
+	// reverted, and removals that failed stay in the snapshot so they are retried.
+	errs := []error{lookupErr}
+	removalsFailed := false
+	failed := map[domain.Platform]map[string]addFailure{}
 	for _, p := range platforms {
 		id := pl.PlatformID(p)
 		if len(toRemove[p]) > 0 {
 			if err := s.providers[p].RemoveTracks(ctx, id, toRemove[p]); err != nil {
-				return errors.Join(lookupErr, fmt.Errorf("remove on %s: %w", p, err))
+				removalsFailed = true
+				errs = append(errs, fmt.Errorf("remove on %s: %w", p, err))
 			}
 		}
-		if len(toAdd[p]) > 0 {
-			if err := s.providers[p].AddTracks(ctx, id, toAdd[p]); err != nil {
-				return errors.Join(lookupErr, fmt.Errorf("add on %s: %w", p, err))
+		added := len(toAdd[p])
+		if added > 0 {
+			var err error
+			failed[p], err = s.addTracks(ctx, p, id, toAdd[p])
+			added -= len(failed[p])
+			if err != nil {
+				errs = append(errs, fmt.Errorf("add on %s: %w", p, err))
 			}
 		}
-		if len(toAdd[p])+len(toRemove[p]) > 0 {
+		if added+len(toRemove[p]) > 0 {
 			log.Info().Str("playlist", pl.Name).Str("platform", string(p)).
-				Int("added", len(toAdd[p])).Int("removed", len(toRemove[p])).Msg("playlist updated")
+				Int("added", added).Int("removed", len(toRemove[p])).Msg("playlist updated")
 		}
 	}
 
-	if err := s.updatePlaylist(pl.ID, func(pl *domain.Playlist) { pl.Tracks = kept }); err != nil {
-		return errors.Join(lookupErr, err)
+	for i := range kept {
+		for p, ids := range failed {
+			id := kept[i].PlatformID(p)
+			if id == "" {
+				continue
+			}
+			switch ids[domain.IDKey(p, id)] {
+			case addRejected:
+				kept[i].SetPlatformID(p, "")
+				kept[i].MarkNotFound(p)
+			case addPostponed:
+				kept[i].SetPlatformID(p, "")
+			}
+		}
+	}
+	final := kept
+	if removalsFailed {
+		final = slices.Concat(kept, removedTracks)
+	}
+	if err := s.updatePlaylist(pl.ID, func(pl *domain.Playlist) { pl.Tracks = final }); err != nil {
+		return 0, errors.Join(append(errs, err)...)
 	}
 	pending := 0
 	for _, t := range kept {
@@ -390,8 +502,8 @@ lookup:
 		}
 	}
 	log.Info().Str("playlist", pl.Name).Int("tracks", len(kept)).
-		Int("lookups", attempts).Int("pendingLookups", pending).Msg("playlist sync progress")
-	return lookupErr
+		Int("lookups", attempts).Int("pendingLookups", pending).Msg("playlist synced")
+	return pending, errors.Join(errs...)
 }
 
 // matcherVersion is bumped whenever track matching improves, so that tracks previously
@@ -439,4 +551,122 @@ func mergeHalves(tracks []domain.Track) []domain.Track {
 		}
 	}
 	return tracks
+}
+
+// minLinkedForCheck is the number of linked playlists from which an empty listing is suspicious.
+const minLinkedForCheck = 2
+
+// checkListings refuses a pass in which a platform lists none of the playlists linked before.
+// A broken or changed API response is far more likely than the user deleting them all at once,
+// and acting on it would delete every playlist on the other platform.
+func checkListings(playlists []domain.Playlist, exists map[domain.Platform]map[string]bool) error {
+	for _, p := range platforms {
+		linked, listed := 0, 0
+		for _, pl := range playlists {
+			id := pl.PlatformID(p)
+			if id == "" || id == domain.LikedID {
+				continue
+			}
+			linked++
+			if exists[p][id] {
+				listed++
+			}
+		}
+		if linked >= minLinkedForCheck && listed == 0 {
+			return fmt.Errorf("%s listed none of %d linked playlists, nothing is changed in this pass", p, linked)
+		}
+	}
+	return nil
+}
+
+// sideOf returns the tracks of a snapshot present on platform p, unlinked from the other platform.
+func sideOf(tracks []domain.Track, p domain.Platform) []domain.Track {
+	var side []domain.Track
+	for _, t := range tracks {
+		if t.PlatformID(p) == "" {
+			continue
+		}
+		t.SetPlatformID(domain.Other(p), "")
+		t.NotFound = nil
+		side = append(side, t)
+	}
+	return side
+}
+
+type addFailure int
+
+const (
+	// addPostponed: the platform was unavailable or rate limited; the add is retried later.
+	addPostponed addFailure = iota + 1
+	// addRejected: the platform refused this particular track; it is not retried.
+	addRejected
+)
+
+// addTracks adds ids to a playlist and reports the ids that were not added, keyed by IDKey.
+// A refused batch is retried one track at a time, so a single bad id does not block the rest;
+// tracks refused while others succeed are rejected, a failure of every track is postponed.
+func (s *Service) addTracks(ctx context.Context, p domain.Platform, playlistID string, ids []string) (map[string]addFailure, error) {
+	err := s.providers[p].AddTracks(ctx, playlistID, ids)
+	if err == nil {
+		return nil, nil
+	}
+	failed := make(map[string]addFailure, len(ids))
+	var limited *domain.RateLimitError
+	// Larger batches are split into several requests, some of which may have succeeded:
+	// retrying them one by one would add duplicates.
+	if errors.As(err, &limited) || len(ids) == 1 || len(ids) > maxSingleAddBatch || ctx.Err() != nil {
+		for _, id := range ids {
+			failed[domain.IDKey(p, id)] = addPostponed
+		}
+		return failed, err
+	}
+
+	var errs []error
+	for i, id := range ids {
+		if err := s.providers[p].AddTracks(ctx, playlistID, []string{id}); err != nil {
+			failed[domain.IDKey(p, id)] = addRejected
+			errs = append(errs, err)
+			if errors.As(err, &limited) || ctx.Err() != nil {
+				for _, rest := range ids[i:] {
+					failed[domain.IDKey(p, rest)] = addPostponed
+				}
+				break
+			}
+		}
+	}
+	if len(failed) == len(ids) {
+		for key := range failed {
+			failed[key] = addPostponed
+		}
+	}
+	if len(failed) == 0 {
+		return nil, nil
+	}
+	for key, reason := range failed {
+		if reason == addRejected {
+			log.Warn().Str("platform", string(p)).Str("track", key).Msg("platform refused a track, marked as not found")
+		}
+	}
+	return failed, errors.Join(errs...)
+}
+
+// maxSingleAddBatch is the largest batch every platform adds in a single request.
+const maxSingleAddBatch = 100
+
+// dropRateLimits removes rate limit errors: they mean postponed work, not a failure.
+func dropRateLimits(err error) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var rest []error
+		for _, e := range joined.Unwrap() {
+			if e = dropRateLimits(e); e != nil {
+				rest = append(rest, e)
+			}
+		}
+		return errors.Join(rest...)
+	}
+	var limited *domain.RateLimitError
+	if errors.As(err, &limited) {
+		return nil
+	}
+	return err
 }

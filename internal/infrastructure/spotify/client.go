@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rs/zerolog/log"
+
 	"spondex/internal/domain"
 )
 
@@ -28,6 +30,9 @@ const (
 	// libraryLimit is the max number of uris per library save/remove request.
 	libraryLimit = 40
 	maxRetries   = 3
+	// maxRetryWait is the longest Retry-After the client waits for; longer limits fail fast,
+	// since Spotify may ban an app for hours after a burst of requests.
+	maxRetryWait = 5 * time.Second
 )
 
 type Client struct {
@@ -42,6 +47,9 @@ type Client struct {
 	app    domain.SpotifyApp
 	token  *domain.OAuthToken
 	userID string
+	// blockedUntil holds rate limit ends per endpoint group: Spotify limits search separately
+	// from playlist and library endpoints.
+	blockedUntil map[string]time.Time
 }
 
 // NewClient creates a Spotify client. onToken is called whenever the token changes and must persist it.
@@ -224,6 +232,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if !strings.HasPrefix(path, "https://") {
 		path = apiBase + path
 	}
+	group := endpointGroup(path)
+	if err := c.checkRateLimit(group); err != nil {
+		return err
+	}
 
 	var payload []byte
 	if body != nil {
@@ -247,11 +259,15 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 			return fmt.Errorf("spotify %s %s: %w", method, path, err)
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRetries {
+		if resp.StatusCode == http.StatusTooManyRequests {
 			resp.Body.Close()
-			wait, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+			seconds, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+			wait := time.Duration(seconds+1) * time.Second
+			if wait > maxRetryWait || attempt >= maxRetries {
+				return c.block(group, time.Now().Add(wait))
+			}
 			select {
-			case <-time.After(time.Duration(wait+1) * time.Second):
+			case <-time.After(wait):
 				continue
 			case <-ctx.Done():
 				return ctx.Err()
@@ -268,6 +284,52 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		}
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
+}
+
+// endpointGroup returns the rate limit group of a request: the first path segment after the API
+// base ("search", "playlists"), or two segments for user endpoints ("me/tracks", "me/playlists"),
+// so a limit on liked tracks does not block the playlist listing.
+func endpointGroup(path string) string {
+	rest := strings.TrimPrefix(strings.TrimPrefix(path, apiBase), "/")
+	rest, _, _ = strings.Cut(rest, "?")
+	segments := strings.SplitN(rest, "/", 3)
+	if segments[0] == "me" && len(segments) > 1 {
+		return segments[0] + "/" + segments[1]
+	}
+	return segments[0]
+}
+
+func (c *Client) checkRateLimit(group string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if until := c.blockedUntil[group]; time.Now().Before(until) {
+		return &domain.RateLimitError{Platform: domain.Spotify, Until: until}
+	}
+	return nil
+}
+
+func (c *Client) block(group string, until time.Time) error {
+	c.mu.Lock()
+	if c.blockedUntil == nil {
+		c.blockedUntil = map[string]time.Time{}
+	}
+	c.blockedUntil[group] = until
+	c.mu.Unlock()
+	log.Warn().Str("endpoint", group).Time("until", until).Msg("spotify rate limit")
+	return &domain.RateLimitError{Platform: domain.Spotify, Until: until}
+}
+
+// RateLimitedUntil returns the latest active rate limit end, or zero time when none is active.
+func (c *Client) RateLimitedUntil() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var latest time.Time
+	for _, until := range c.blockedUntil {
+		if until.After(latest) && time.Now().Before(until) {
+			latest = until
+		}
+	}
+	return latest
 }
 
 func (c *Client) currentUserID(ctx context.Context) (string, error) {
@@ -336,9 +398,13 @@ func (c *Client) PlaylistTracks(ctx context.Context, playlistID string) ([]domai
 			if t == nil {
 				t = it.Track
 			}
-			// Local files have no catalog id and cannot be synced.
-			if t == nil || t.ID == "" {
+			if t == nil {
+				// The entry exists but Spotify did not return it (e.g. gone from the catalog).
+				result = append(result, domain.RemoteTrack{})
 				continue
+			}
+			if t.ID == "" {
+				continue // a local file: it has no catalog id and is never synced
 			}
 			if t.Type != "track" {
 				// Episodes are kept as presence only: they cannot be matched, but must not look removed.

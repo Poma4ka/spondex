@@ -135,8 +135,17 @@ async function loadStatus() {
   $("sync-now").disabled = st.syncing || !ready;
   $("sync-now").classList.toggle("spinning", st.syncing);
 
-  $("sync-error").hidden = !st.lastError;
-  $("sync-error").textContent = st.lastError ? "Ошибка синхронизации: " + st.lastError : "";
+  // A dismissed error stays hidden until a different one appears; once errors stop, it is forgotten.
+  if (!st.lastError) localStorage.removeItem("dismissedError");
+  $("sync-error").hidden = !st.lastError || st.lastError === localStorage.getItem("dismissedError");
+  $("sync-error-text").textContent = st.lastError ? "Ошибка синхронизации: " + st.lastError : "";
+
+  const limitedUntil = st.spotifyLimitedUntil && new Date(st.spotifyLimitedUntil);
+  $("rate-limit").hidden = !limitedUntil;
+  if (limitedUntil) {
+    $("rate-limit").textContent = `Spotify временно ограничил запросы до ${formatTime(limitedUntil)}. ` +
+      "Поиск треков в Spotify продолжится автоматически, остальное синхронизируется как обычно.";
+  }
 
   renderConnections(st);
 
@@ -292,6 +301,7 @@ function renderPlaylist() {
   $("playlist-title").textContent = pl.name;
   $("playlist-markers").replaceChildren(marker("spotify", !!pl.spotifyId), marker("yandex", !!pl.yandexId));
   $("track-count").textContent = trackCount(tracks.length);
+  $("delete-playlist").hidden = isLiked(pl);
 
   const filter = $("search-query").value.trim().toLowerCase();
   const visible = tracks.filter((t) =>
@@ -335,6 +345,18 @@ async function refresh() {
 const REMOVE_CONFIRM_WINDOW_MS = 2 * 60 * 1000;
 let removeConfirmedAt = 0;
 
+async function deletePlaylist() {
+  const pl = state.current;
+  const where = PLATFORMS.filter((p) => (p === "spotify" ? pl.spotifyId : pl.yandexId)).map((p) => PLATFORM_NAMES[p]);
+  if (!confirm(`Удалить плейлист «${pl.name}» в ${where.join(" и ")}?\n\nЭто нельзя отменить.`)) return;
+  await api("DELETE", `/api/playlists/${encodeURIComponent(pl.id)}`);
+  toast("Плейлист удалён");
+  state.current = null;
+  $("playlist-content").hidden = true;
+  $("playlist-empty").hidden = false;
+  await loadPlaylists();
+}
+
 async function removeTrack(t) {
   if (Date.now() - removeConfirmedAt > REMOVE_CONFIRM_WINDOW_MS &&
       !confirm(`Удалить «${t.title}» из плейлиста на обеих платформах?\n\nСледующие 2 минуты удаление будет без подтверждения.`)) return;
@@ -361,14 +383,33 @@ function inPlaylist(t) {
     (t.spotifyId && x.spotifyId === t.spotifyId) || (t.yandexId && yandexKey(x.yandexId) === yandexKey(t.yandexId)));
 }
 
+function formatTime(d) {
+  const sameDay = d.toDateString() === new Date().toDateString();
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return sameDay ? time : `${d.toLocaleDateString()} ${time}`;
+}
+
+function searchWarningText(w) {
+  const name = PLATFORM_NAMES[w.platform];
+  return w.limitedUntil
+    ? `${name}: лимит запросов до ${formatTime(new Date(w.limitedUntil))}, показаны результаты остальных платформ.`
+    : `${name}: поиск не удался (${w.error}).`;
+}
+
 async function search(query) {
   const list = $("search-list");
   list.replaceChildren(el("li", { className: "note", textContent: "Ищем…" }));
   $("search-results").hidden = false;
 
+  $("search-warnings").hidden = true;
+
   let results;
   try {
-    results = await api("GET", "/api/search?q=" + encodeURIComponent(query));
+    const res = await api("GET", "/api/search?q=" + encodeURIComponent(query));
+    results = res.tracks;
+    const warnings = res.warnings || [];
+    $("search-warnings").hidden = warnings.length === 0;
+    $("search-warnings").textContent = warnings.map(searchWarningText).join(" ");
   } catch (e) {
     list.replaceChildren(el("li", { className: "note", textContent: "Поиск не удался: " + e.message }));
     return;
@@ -387,8 +428,13 @@ async function search(query) {
     }, icon(added ? "check" : "plus"));
     add.onclick = () => busy(add, async () => {
       const res = await api("POST", `/api/playlists/${encodeURIComponent(state.current.id)}/tracks`, t);
-      const missing = (res.notFound || []).map((p) => PLATFORM_NAMES[p]);
-      toast(missing.length ? `Добавлен, но не найден в: ${missing.join(", ")}` : "Трек добавлен");
+      const notFound = res.notFound || [];
+      const missing = notFound.map((p) => PLATFORM_NAMES[p]);
+      // No id and no not-found marker: the lookup was postponed by a rate limit.
+      const later = PLATFORMS.filter((p) => !(p === "spotify" ? res.spotifyId : res.yandexId) && !notFound.includes(p))
+        .map((p) => PLATFORM_NAMES[p]);
+      toast(missing.length ? `Добавлен, но не найден в: ${missing.join(", ")}`
+        : later.length ? `Добавлен; в ${later.join(", ")} появится после снятия лимита запросов` : "Трек добавлен");
       add.className = "icon-btn small action visible done";
       setIcon(add, "check");
       await refresh();
@@ -510,6 +556,11 @@ function bind() {
     if (q) guarded(() => search(q));
   };
   $("search-close").onclick = clearSearch;
+  $("delete-playlist").onclick = () => busy($("delete-playlist"), deletePlaylist);
+  $("sync-error-close").onclick = () => {
+    localStorage.setItem("dismissedError", state.status.lastError);
+    $("sync-error").hidden = true;
+  };
 
   document.addEventListener("keydown", (e) => {
     const typing = ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);

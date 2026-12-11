@@ -12,7 +12,9 @@ const (
 	Yandex  Platform = "yandex"
 )
 
-// RemoteTrack is a track as seen on a single platform.
+// RemoteTrack is a track as seen on a single platform. In a playlist listing, an entry without
+// an ID is one the platform could not return (e.g. a track gone from the catalog), and an entry
+// without a title is known only by its ID.
 type RemoteTrack struct {
 	ID         string   `json:"id"`
 	Title      string   `json:"title"`
